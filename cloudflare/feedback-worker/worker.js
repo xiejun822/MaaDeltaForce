@@ -17,6 +17,14 @@
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB
 const RATE_LIMIT_WINDOW_SEC = 600; // 10 min
 const RATE_LIMIT_MAX_REQ = 5;
+const ADMIN_COOKIE_NAME = "maadf_admin";
+const ADMIN_COOKIE_MAX_AGE = 43200; // 12 hours
+const ADMIN_SECURITY_HEADERS = {
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+};
 
 const VALID_CATEGORIES = new Set(["bug", "cloud", "ui", "suggestion", "other"]);
 
@@ -66,17 +74,50 @@ function timingSafeEqualStr(a, b) {
   return crypto.subtle.timingSafeEqual(ba, bb);
 }
 
-function verifyAdminAuth(request, env, url) {
+function parseCookies(request) {
+  const raw = request.headers.get("Cookie") || "";
+  const map = new Map();
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) {
+      try {
+        map.set(k, decodeURIComponent(v));
+      } catch {
+        map.set(k, v);
+      }
+    }
+  }
+  return map;
+}
+
+function buildAdminCookie(value, maxAge, url) {
+  const secure = url.protocol === "https:" ? "; Secure" : "";
+  return `${ADMIN_COOKIE_NAME}=${encodeURIComponent(value)}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`;
+}
+
+function verifyAdminAuth(request, env) {
   const expected = env.ADMIN_TOKEN;
-  if (!expected) return false;
+  if (!expected) return { ok: false, method: "" };
   const authHeader = request.headers.get("Authorization") || "";
   if (authHeader.startsWith("Bearer ")) {
     const token = authHeader.slice(7).trim();
-    if (timingSafeEqualStr(token, expected)) return true;
+    if (timingSafeEqualStr(token, expected)) return { ok: true, method: "bearer" };
   }
-  const qToken = url.searchParams.get("token") || "";
-  if (qToken && timingSafeEqualStr(qToken, expected)) return true;
-  return false;
+  const cookies = parseCookies(request);
+  const cookieToken = cookies.get(ADMIN_COOKIE_NAME) || "";
+  if (cookieToken && timingSafeEqualStr(cookieToken, expected)) {
+    return { ok: true, method: "cookie" };
+  }
+  return { ok: false, method: "" };
+}
+
+function isSameOriginRequest(request, url) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return false;
+  return origin === url.origin;
 }
 
 async function checkRateLimit(request) {
@@ -263,13 +304,45 @@ async function listFeedbackMetas(env, limit = 50) {
   return items;
 }
 
-function renderAdminHtml(items, tokenParam) {
-  const qs = tokenParam ? `&token=${encodeURIComponent(tokenParam)}` : "";
+function renderAdminLoginHtml(errorMsg = "") {
+  const errBlock = errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : "";
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>MaaDeltaForce 管理登录</title>
+<style>
+  body { background:#0f141b; color:#e5e7eb; font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; margin:0; padding:48px 16px; }
+  .box { max-width:400px; margin:0 auto; background:#18202b; border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:24px; }
+  h1 { font-size:20px; margin:0 0 8px; color:#34d399; }
+  p { color:#9ca3af; font-size:13px; margin:0 0 18px; line-height:1.5; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid rgba(255,255,255,0.16); background:#0d1117; color:#e5e7eb; font-size:14px; margin-bottom:14px; }
+  button { width:100%; background:#059669; color:#fff; border:none; padding:10px 14px; border-radius:8px; font-size:14px; font-weight:600; cursor:pointer; }
+  button:hover { background:#10b981; }
+  .err { background:rgba(248,113,113,0.15); border:1px solid rgba(248,113,113,0.4); color:#fca5a5; padding:8px 10px; border-radius:8px; font-size:13px; margin-bottom:14px; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <h1>MaaDeltaForce 反馈后台</h1>
+    <p>请输入管理员令牌（将以 HttpOnly Cookie 会话登录，不再通过 URL 暴露密钥）。</p>
+    ${errBlock}
+    <form method="POST" action="/admin/login">
+      <input type="password" name="token" placeholder="ADMIN_TOKEN" autocomplete="current-password" required autofocus />
+      <button type="submit">登录后台</button>
+    </form>
+  </div>
+</body>
+</html>`;
+}
+
+function renderAdminHtml(items) {
   const rows = items.length
     ? items
         .map((it) => {
           const dlBtn = it.has_attachment
-            ? `<a class="btn" href="/admin/download?key=${encodeURIComponent(it.attachment_key)}${qs}">下载诊断包 (${Math.max(1, Math.round((it.attachment_size || 0) / 1024))} KB)</a>`
+            ? `<a class="btn" href="/admin/download?key=${encodeURIComponent(it.attachment_key)}">下载诊断包 (${Math.max(1, Math.round((it.attachment_size || 0) / 1024))} KB)</a>`
             : `<span class="muted">无附件</span>`;
           return `
             <div class="card">
@@ -303,7 +376,8 @@ function renderAdminHtml(items, tokenParam) {
 <style>
   body { background:#0f141b; color:#e5e7eb; font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; margin:0; padding:24px; }
   .wrap { max-width:960px; margin:0 auto; }
-  h1 { font-size:22px; margin:0 0 6px; color:#34d399; }
+  .topbar { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:6px; }
+  h1 { font-size:22px; margin:0; color:#34d399; }
   .sub { color:#9ca3af; font-size:13px; margin-bottom:20px; }
   .card { background:#18202b; border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:16px; margin-bottom:14px; }
   .row { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
@@ -312,14 +386,21 @@ function renderAdminHtml(items, tokenParam) {
   .meta { color:#9ca3af; font-size:12px; margin-top:8px; }
   .desc { background:#0d1117; border-radius:8px; padding:10px 12px; white-space:pre-wrap; word-break:break-word; font-size:13px; line-height:1.55; margin:10px 0; }
   .actions { display:flex; gap:10px; align-items:center; }
-  .btn { display:inline-block; background:#059669; color:#fff; text-decoration:none; padding:6px 12px; border-radius:6px; font-size:13px; font-weight:600; }
+  .btn { display:inline-block; background:#059669; color:#fff; text-decoration:none; padding:6px 12px; border-radius:6px; font-size:13px; font-weight:600; border:none; cursor:pointer; }
   .btn:hover { background:#10b981; }
+  .btn-ghost { background:#243041; color:#cbd5e1; }
+  .btn-ghost:hover { background:#334155; }
   .muted { color:#9ca3af; font-size:13px; }
 </style>
 </head>
 <body>
   <div class="wrap">
-    <h1>MaaDeltaForce 用户反馈后台</h1>
+    <div class="topbar">
+      <h1>MaaDeltaForce 用户反馈后台</h1>
+      <form method="POST" action="/admin/logout" style="margin:0;">
+        <button class="btn btn-ghost" type="submit">退出登录</button>
+      </form>
+    </div>
     <div class="sub">共展示最近 ${items.length} 条反馈（所有诊断包已在客户端完成自动脱敏）</div>
     ${rows}
   </div>
@@ -341,48 +422,98 @@ export default {
     }
 
     if (path.startsWith("/admin")) {
-      if (!verifyAdminAuth(request, env, url)) {
-        return jsonResp({ ok: false, error: "Unauthorized" }, 401);
+      if (request.method === "POST" && path === "/admin/login") {
+        let token = "";
+        try {
+          const form = await request.formData();
+          token = String(form.get("token") || "").trim();
+        } catch {
+          token = "";
+        }
+        if (!env.ADMIN_TOKEN || !timingSafeEqualStr(token, env.ADMIN_TOKEN)) {
+          return new Response(renderAdminLoginHtml("管理员令牌无效，请重试。"), {
+            status: 401,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              ...ADMIN_SECURITY_HEADERS,
+            },
+          });
+        }
+        return new Response(null, {
+          status: 303,
+          headers: {
+            Location: "/admin",
+            "Set-Cookie": buildAdminCookie(token, ADMIN_COOKIE_MAX_AGE, url),
+            ...ADMIN_SECURITY_HEADERS,
+          },
+        });
+      }
+
+      if (request.method === "POST" && path === "/admin/logout") {
+        return new Response(null, {
+          status: 303,
+          headers: {
+            Location: "/admin",
+            "Set-Cookie": buildAdminCookie("", 0, url),
+            ...ADMIN_SECURITY_HEADERS,
+          },
+        });
+      }
+
+      const auth = verifyAdminAuth(request, env);
+      if (!auth.ok) {
+        if (request.method === "GET" && path === "/admin") {
+          return new Response(renderAdminLoginHtml(), {
+            status: 401,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              ...ADMIN_SECURITY_HEADERS,
+            },
+          });
+        }
+        return jsonResp({ ok: false, error: "Unauthorized" }, 401, ADMIN_SECURITY_HEADERS);
       }
 
       if (request.method === "GET" && path === "/admin") {
         const items = await listFeedbackMetas(env, 50);
-        const tokenParam = url.searchParams.get("token") || "";
-        return new Response(renderAdminHtml(items, tokenParam), {
+        return new Response(renderAdminHtml(items), {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-store",
+            ...ADMIN_SECURITY_HEADERS,
           },
         });
       }
 
       if (request.method === "GET" && path === "/admin/api/list") {
         const items = await listFeedbackMetas(env, 50);
-        return jsonResp({ ok: true, count: items.length, items });
+        return jsonResp({ ok: true, count: items.length, items }, 200, ADMIN_SECURITY_HEADERS);
       }
 
       if (request.method === "GET" && path === "/admin/download") {
         const key = url.searchParams.get("key") || "";
         if (!key.startsWith("feedbacks/") || !key.endsWith("/diagnostics.zip") || key.includes("..")) {
-          return jsonResp({ ok: false, error: "Invalid attachment key" }, 400);
+          return jsonResp({ ok: false, error: "Invalid attachment key" }, 400, ADMIN_SECURITY_HEADERS);
         }
         const obj = await env.FEEDBACK_BUCKET.get(key);
         if (!obj) {
-          return jsonResp({ ok: false, error: "Not found" }, 404);
+          return jsonResp({ ok: false, error: "Not found" }, 404, ADMIN_SECURITY_HEADERS);
         }
-        const headers = new Headers();
+        const headers = new Headers(ADMIN_SECURITY_HEADERS);
         obj.writeHttpMetadata(headers);
         headers.set("Cache-Control", "no-store");
         return new Response(obj.body, { headers });
       }
 
       if (request.method === "DELETE" && path === "/admin/api/item") {
+        if (auth.method === "cookie" && !isSameOriginRequest(request, url)) {
+          return jsonResp({ ok: false, error: "Forbidden cross-origin delete" }, 403, ADMIN_SECURITY_HEADERS);
+        }
         const prefix = url.searchParams.get("prefix") || "";
         if (!prefix.startsWith("feedbacks/") || prefix.includes("..")) {
-          return jsonResp({ ok: false, error: "Invalid prefix" }, 400);
+          return jsonResp({ ok: false, error: "Invalid prefix" }, 400, ADMIN_SECURITY_HEADERS);
         }
         await env.FEEDBACK_BUCKET.delete([`${prefix}/meta.json`, `${prefix}/diagnostics.zip`]);
-        return jsonResp({ ok: true, deleted: prefix });
+        return jsonResp({ ok: true, deleted: prefix }, 200, ADMIN_SECURITY_HEADERS);
       }
     }
 

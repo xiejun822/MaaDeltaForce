@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from agent.craft_service import PROJECT_ROOT
@@ -561,19 +562,61 @@ def fetch_checksums(
     proxy_url: str | None = None,
     timeout: float = 12.0,
 ) -> dict[str, str]:
+    """
+    获取 SHA256SUMS.txt 校验清单：
+    - 优先直接从官方 GitHub 源（本机代理或直连）拉取，降低第三方镜像同时篡改安装包与校验文件的风险；
+    - 若官方源不可达，再回退镜像源；若多个镜像源均返回结果，则交叉比对一致性，发现冲突直接拒绝。
+    """
     if checksum_asset is None:
         return {}
     if proxy_url is None:
         proxy_url = detect_local_http_proxy()
-    for url, prx, _lbl in _build_route_plan(checksum_asset.url, mirror_mode, custom_mirror, proxy_url):
+
+    # 1. 优先尝试官方 GitHub 源（文件不足 1 KB，短超时探测）
+    official_routes: list[tuple[str, str | None]] = []
+    if proxy_url:
+        official_routes.append((checksum_asset.url, proxy_url))
+    official_routes.append((checksum_asset.url, None))
+
+    direct_timeout = min(float(timeout), 6.0)
+    for url, prx in official_routes:
         try:
-            raw = _http_get_bytes(url, timeout=timeout, proxy_url=prx)
+            raw = _http_get_bytes(url, timeout=direct_timeout, proxy_url=prx)
             parsed = parse_sha256sums(raw.decode("utf-8", errors="replace"))
             if parsed:
                 return parsed
         except Exception:
             continue
-    return {}
+
+    # 2. 官方源不可达时回退镜像路由，并对多镜像结果做一致性交叉验证
+    mirror_results: list[tuple[str, dict[str, str]]] = []
+    for url, prx, label in _build_route_plan(checksum_asset.url, mirror_mode, custom_mirror, proxy_url):
+        if url == checksum_asset.url:
+            continue
+        try:
+            raw = _http_get_bytes(url, timeout=timeout, proxy_url=prx)
+            parsed = parse_sha256sums(raw.decode("utf-8", errors="replace"))
+            if parsed:
+                mirror_results.append((label, parsed))
+                if len(mirror_results) >= 2:
+                    break
+        except Exception:
+            continue
+
+    if not mirror_results:
+        return {}
+
+    if len(mirror_results) >= 2:
+        first_label, first_map = mirror_results[0]
+        second_label, second_map = mirror_results[1]
+        common_keys = set(first_map.keys()) & set(second_map.keys())
+        for key in common_keys:
+            if first_map[key] != second_map[key]:
+                raise RuntimeError(
+                    f"检测到校验清单在不同镜像间不一致（{first_label} vs {second_label}: {key}），已中止更新以防篡改"
+                )
+
+    return mirror_results[0][1]
 
 
 def download_asset(
@@ -581,6 +624,7 @@ def download_asset(
     dest_path: Path,
     *,
     expected_sha256: str = "",
+    require_checksum: bool = True,
     mirror_mode: str = "auto",
     custom_mirror: str = "",
     proxy_url: str | None = None,
@@ -589,6 +633,9 @@ def download_asset(
     timeout: float = 20.0,
 ) -> Path:
     """下载 Release 附件，自动识别本机代理并按最优路线回退，支持进度回调与 SHA-256 强制校验。"""
+    if require_checksum and not str(expected_sha256 or "").strip():
+        raise RuntimeError(f"缺少 {asset.name} 的 SHA-256 校验值，已拒绝下载未校验更新包")
+
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
     if proxy_url is None:
@@ -655,14 +702,49 @@ def download_asset(
     raise RuntimeError(f"下载 {asset.name} 失败：{last_err}")
 
 
+def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """安全解压 ZIP：拦截 Zip Slip 路径穿越、绝对路径/盘符及符号链接条目。"""
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK:
+                raise ValueError(f"拒绝解压包含符号链接的条目: {raw_name!r}")
+
+            norm_posix = raw_name.replace("\\", "/")
+            if norm_posix.startswith("/") or re.match(r"^[A-Za-z]:", norm_posix):
+                raise ValueError(f"检测到非法绝对路径条目（Zip Slip）: {raw_name!r}")
+
+            parts = PurePosixPath(norm_posix).parts
+            if any(part in ("..", "") for part in parts if part != "/"):
+                raise ValueError(f"检测到路径穿越条目（Zip Slip）: {raw_name!r}")
+
+            rel_parts = [p for p in parts if p not in (".", "/")]
+            if not rel_parts:
+                continue
+
+            target = (dest_root.joinpath(*rel_parts)).resolve()
+            if not target.is_relative_to(dest_root):
+                raise ValueError(f"解压目标越界（Zip Slip）: {raw_name!r}")
+
+            if info.is_dir() or norm_posix.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
 def extract_zip_to_staging(zip_path: Path, staging_dir: Path) -> Path:
-    """解压更新 ZIP，并自动剥离全量便携包的单层外包目录，返回对齐应用根目录的内容路径。"""
+    """解压更新 ZIP（带 Zip Slip 防护），并自动剥离全量便携包的单层外包目录，返回对齐应用根目录的内容路径。"""
     if staging_dir.exists():
         shutil.rmtree(staging_dir, ignore_errors=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(staging_dir)
+    safe_extract_zip(zip_path, staging_dir)
 
     children = [p for p in staging_dir.iterdir()]
     if len(children) == 1 and children[0].is_dir():
@@ -702,6 +784,7 @@ def prepare_and_download_update(
     app_root: Path = PROJECT_ROOT,
     mirror_mode: str = "auto",
     custom_mirror: str = "",
+    require_checksum: bool = True,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[str, Path]:
@@ -729,11 +812,17 @@ def prepare_and_download_update(
 
     asset = info.preferred_asset
     pkg_kind = info.package_kind
+    expected_hash = checksums.get(asset.name, "")
+    if require_checksum and not expected_hash:
+        raise RuntimeError(
+            f"未能获取到 {asset.name} 的官方 SHA-256 校验值（SHA256SUMS.txt 缺失或不可达），为保障安全已中止自动更新"
+        )
 
     dl_path = download_asset(
         asset,
         work_dir / asset.name,
-        expected_sha256=checksums.get(asset.name, ""),
+        expected_sha256=expected_hash,
+        require_checksum=require_checksum,
         mirror_mode=mirror_mode,
         custom_mirror=custom_mirror,
         progress_cb=progress_cb,
@@ -756,10 +845,14 @@ def prepare_and_download_update(
             if progress_cb:
                 progress_cb(0, 0, f"{reason}，正在下载全量便携包...")
             fb = info.fallback_portable_asset
+            fb_hash = checksums.get(fb.name, "")
+            if require_checksum and not fb_hash:
+                raise RuntimeError(f"缺少全量包 {fb.name} 的 SHA-256 校验值，已中止更新")
             fb_path = download_asset(
                 fb,
                 work_dir / fb.name,
-                expected_sha256=checksums.get(fb.name, ""),
+                expected_sha256=fb_hash,
+                require_checksum=require_checksum,
                 mirror_mode=mirror_mode,
                 custom_mirror=custom_mirror,
                 progress_cb=progress_cb,
