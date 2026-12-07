@@ -70,15 +70,17 @@ def sanitize_text(text: str, *, app_root: Path = PROJECT_ROOT) -> str:
         return ""
     out = text
 
-    # 1. 替换项目根目录（兼容正反斜杠与 JSON 双反斜杠）
-    root_str = str(app_root.resolve())
-    for variant in (
-        root_str.replace("\\", "\\\\"),
-        root_str,
-        root_str.replace("\\", "/"),
-    ):
-        if variant and variant in out:
-            out = out.replace(variant, "<APP_DIR>")
+    # 1. 替换项目根目录（兼容正反斜杠、JSON 双反斜杠、Windows 8.3 短路径及大小写差异）
+    raw_root = str(app_root)
+    resolved_root = str(app_root.resolve())
+    variants: list[str] = []
+    for base in (resolved_root, raw_root):
+        for v in (base.replace("\\", "\\\\"), base, base.replace("\\", "/")):
+            if v and v not in variants:
+                variants.append(v)
+    variants.sort(key=len, reverse=True)
+    for variant in variants:
+        out = re.sub(re.escape(variant), "<APP_DIR>", out, flags=re.IGNORECASE)
 
     # 2. 替换当前系统用户名路径与其他 Windows Users 路径
     out = _RE_WIN_USER_BS.sub(r"\1<USER>", out)
