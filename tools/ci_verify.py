@@ -4,6 +4,7 @@ import argparse
 import json
 import py_compile
 import sys
+import unittest
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -60,6 +61,14 @@ def run_ci_checks() -> int:
     assert e1.user_text is None
     e2 = format_log_entry("  - 工作台(work   ): Top1=.45 ACP Super (+31,424/h, 净利+251,396, 耗时8h)")
     assert "+31,424/h" in (e2.user_text or "")
+
+    # 4. Run unit test suite under tests/
+    tests_dir = PROJECT_ROOT / "tests"
+    if tests_dir.is_dir():
+        suite = unittest.defaultTestLoader.discover(str(tests_dir), pattern="test_*.py")
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        assert result.wasSuccessful(), f"Unit tests failed: {len(result.failures)} failures, {len(result.errors)} errors"
+        print(f"[CI] unittest passed ({result.testsRun} tests)")
 
     print("[CI] ALL_CI_CHECKS_PASSED")
     return 0
