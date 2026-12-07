@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import io
+import json
+import math
+import os
 import re
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +46,46 @@ def scale_roi(x: int, y: int, w: int, h: int, pad: int = 0) -> list[int]:
     sw = scale_val(w) + pad * 2
     sh = scale_val(h) + pad * 2
     return [sx, sy, sw, sh]
+
+
+def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """原子写文本：先写入同目录临时文件并 fsync，再 os.replace 覆盖，防止多进程竞争或强杀导致文件截断。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        last_err: OSError | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_json(path: Path, data: Any, *, indent: int = 2) -> None:
+    text = json.dumps(data, ensure_ascii=False, indent=indent)
+    atomic_write_text(path, text, encoding="utf-8")
+
+
+def atomic_dump_yaml(ryaml: YAML, data: Any, path: Path) -> None:
+    """先序列化到内存缓冲区再原子落盘，避免序列化失败时破坏原有配置文件。"""
+    buf = io.StringIO()
+    ryaml.dump(data, buf)
+    atomic_write_text(path, buf.getvalue(), encoding="utf-8")
 
 
 def load_static_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
@@ -121,8 +167,7 @@ def consume_queue_item(department: str, path: Path = USER_CONFIG_PATH) -> None:
                 if isinstance(item, list):
                     item.fa.set_flow_style()
 
-    with path.open("w", encoding="utf-8") as f:
-        ryaml.dump(ucfg, f)
+    atomic_dump_yaml(ryaml, ucfg, path)
 
 
 def normalize_ocr_text(text: str) -> str:
@@ -165,3 +210,55 @@ def parse_price(price_text: str | None) -> int | None:
     if not digits:
         return None
     return int(digits)
+
+
+def evaluate_buy_price_guard(
+    actual_price: int | None,
+    *,
+    estimated_cost: float | None = None,
+    estimated_profit: float | None = None,
+    max_cost_ratio: float = 1.25,
+    min_net_profit: float = 0.0,
+) -> tuple[bool, str]:
+    """
+    校验「一键补齐」弹窗实测总价是否在安全风控范围内：
+    - 实测总价为「缺失材料」补购价，若 <= 估算总成本说明无溢价风险；
+    - 若超出估算总成本，按比例上限 (max_cost_ratio) 与折算净利下限 (min_net_profit) 双重熔断，
+      防止市场突发扫货飙价导致亏损下单。
+    """
+    if actual_price is None or actual_price <= 0:
+        return False, f"价格异常/含不可购材料 (price={actual_price})"
+
+    has_est_cost = (
+        isinstance(estimated_cost, (int, float))
+        and math.isfinite(estimated_cost)
+        and float(estimated_cost) > 0.0
+    )
+    if not has_est_cost:
+        return True, ""
+
+    est_cost_val = float(estimated_cost)
+    if max_cost_ratio > 0:
+        max_allowed = est_cost_val * float(max_cost_ratio)
+        if actual_price > max_allowed:
+            return (
+                False,
+                f"补齐总价 {actual_price:,} 超过估算成本上限 {round(max_allowed):,} "
+                f"(估算成本 {round(est_cost_val):,} × {max_cost_ratio:.2f})",
+            )
+
+    if (
+        actual_price > est_cost_val
+        and isinstance(estimated_profit, (int, float))
+        and math.isfinite(estimated_profit)
+    ):
+        overrun = actual_price - est_cost_val
+        adjusted_profit = float(estimated_profit) - overrun
+        if adjusted_profit < float(min_net_profit):
+            return (
+                False,
+                f"材料涨价导致预估净利跌破下限 (实价 {actual_price:,}，估算成本 {round(est_cost_val):,}，"
+                f"折算净利 {round(adjusted_profit):,} < {round(min_net_profit):,})",
+            )
+
+    return True, ""

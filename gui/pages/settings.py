@@ -133,6 +133,20 @@ class SettingsPage(ScrollArea):
         grp_auto.addSettingCard(c_retry)
         self._cards.append(c_retry)
 
+        c_guard = SettingsRowCard(
+            "一键补齐溢价熔断上限（%）",
+            "联机利润模式下，若实测补齐总价超过估算成本的该百分比（或溢价吞没全部利润），自动按 Esc 跳过防亏损下单（0 = 关闭比例熔断）",
+            container,
+        )
+        self.spin_price_guard = SpinBox(c_guard)
+        self.spin_price_guard.setRange(0, 300)
+        self.spin_price_guard.setSingleStep(5)
+        self.spin_price_guard.setSuffix("%")
+        self.spin_price_guard.setFixedWidth(140)
+        c_guard.add_control(self.spin_price_guard)
+        grp_auto.addSettingCard(c_guard)
+        self._cards.append(c_guard)
+
         self.sw_draw = SwitchButton(container)
         if not self.state.is_release_mode:
             c_draw = SettingsRowCard("保存识别可视化调试图", "开启后将把每次 OCR/模板匹配标注图写入 debug/<env>/vision/", container)
@@ -258,6 +272,9 @@ class SettingsPage(ScrollArea):
             self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
             self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
             self.spin_retry.setValue(int(ucfg.get("stash_full_retry_interval") or 1800))
+            raw_ratio = ucfg.get("price_guard_max_cost_ratio", 1.25)
+            guard_pct = int(round(float(raw_ratio) * 100)) if raw_ratio is not None else 125
+            self.spin_price_guard.setValue(max(0, min(300, guard_pct)))
             self.edit_webhook.setText(str(ucfg.get("notify_webhook_url") or ""))
         finally:
             self._loading = False
@@ -270,6 +287,7 @@ class SettingsPage(ScrollArea):
         self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
         self.spin_keepalive.valueChanged.connect(self._schedule_user_cfg_save)
         self.spin_retry.valueChanged.connect(self._schedule_user_cfg_save)
+        self.spin_price_guard.valueChanged.connect(self._schedule_user_cfg_save)
         self.edit_webhook.textChanged.connect(self._schedule_user_cfg_save)
         self.edit_webhook.editingFinished.connect(self._flush_user_config)
         self.btn_test_wh.clicked.connect(lambda: self.state.test_webhook(self.edit_webhook.text()))
@@ -345,6 +363,7 @@ class SettingsPage(ScrollArea):
                 "auto_exit_cloud_on_wait": bool(self.sw_auto_exit.isChecked()),
                 "cloud_keepalive_interval": int(self.spin_keepalive.value()),
                 "stash_full_retry_interval": int(self.spin_retry.value()),
+                "price_guard_max_cost_ratio": round(int(self.spin_price_guard.value()) / 100.0, 2),
                 "notify_webhook_url": self.edit_webhook.text().strip(),
             }
         )

@@ -10,7 +10,14 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
 
 import fetch_crafting_profits as fcp
-from agent.craft_service import DEPARTMENTS, DEPARTMENT_LABELS, PROJECT_ROOT, USER_CONFIG_PATH
+from agent.craft_service import (
+    DEPARTMENTS,
+    DEPARTMENT_LABELS,
+    PROJECT_ROOT,
+    USER_CONFIG_PATH,
+    atomic_dump_yaml,
+    atomic_write_json,
+)
 
 
 PROFIT_PLAN_PATH = PROJECT_ROOT / "config" / "profit_plan.json"
@@ -46,12 +53,11 @@ def add_persisted_exclude(
         "reason": reason.strip() or "存在制造门槛或未解锁",
         "recorded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "description": "自动记录的存在制造门槛/未解锁/人工排除的特勤处物品，联机获取收益方案时自动跳过。",
         "items": existing,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(path, payload)
 
 
 def clean_recipe_name(name: str) -> str:
@@ -147,8 +153,7 @@ def fetch_best_hourly_plan(
         "departments": departments_plan,
     }
 
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    save_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(save_path, plan)
     return plan
 
 
@@ -180,8 +185,7 @@ def sync_plan_to_user_config(plan: dict[str, Any], path: Path = USER_CONFIG_PATH
             seq[0].fa.set_flow_style()
             ucfg[dep] = seq
 
-    with path.open("w", encoding="utf-8") as f:
-        ryaml.dump(ucfg, f)
+    atomic_dump_yaml(ryaml, ucfg, path)
 
 
 def print_profit_plan(plan: dict[str, Any]) -> None:

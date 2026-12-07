@@ -37,6 +37,7 @@ _RE_HIT_TARGET = re.compile(r"命中目标\s+(?:tech|work|medical|armor)/(.+?)\s
 _RE_BUY_TOTAL = re.compile(r"一键补齐清单总价\s*([\d,]+)")
 _RE_START_CRAFT = re.compile(r"开始制造\s+(.+)$")
 _RE_PREREQ = re.compile(r"自动标记排除\s+(.+?)\s*\((.+)\)")
+_RE_PRICE_GUARD = re.compile(r"触发价格风控熔断，放弃\s+(.+?)\s*\((.+)\)")
 _RE_CLAIM_START = re.compile(r"收取\s+(\S+)\s+完成物品")
 _RE_CLAIM_OK = re.compile(r"(\S+)\s+领取成功")
 _RE_SLEEP_EXIT = re.compile(r"休眠\s+([0-9:]+).*?预计\s+([0-9:]+)")
@@ -139,6 +140,10 @@ def format_log_entry(raw_line: str) -> LogEntry:
     m = _RE_PREREQ.search(text)
     if m:
         return LogEntry(ts, "warning", f"⚠ 「{m.group(1).strip()}」暂未满足解锁条件（{m.group(2).strip()}），已自动跳过", text)
+
+    m = _RE_PRICE_GUARD.search(text)
+    if m:
+        return LogEntry(ts, "warning", f"⚠ 「{m.group(1).strip()}」触发价格风控熔断（{m.group(2).strip()}），已放弃并顺延候选", text)
 
     # 7. 省时长休眠与保活
     m = _RE_SLEEP_EXIT.search(text)

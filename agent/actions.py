@@ -18,8 +18,10 @@ from agent.craft_service import (
     DEPARTMENTS,
     DEPARTMENT_LABELS,
     PROJECT_ROOT,
+    atomic_write_json,
     best_match_item,
     consume_queue_item,
+    evaluate_buy_price_guard,
     get_720p_coords,
     load_static_config,
     load_user_config,
@@ -238,11 +240,14 @@ class BlackSiteCraftOrchestrator(CustomAction):
         target: str,
         *,
         consume_config: bool,
+        price_meta: dict[str, Any] | None = None,
+        price_guard_max_ratio: float = 1.25,
+        price_guard_min_profit: float = 0.0,
     ) -> bool:
         """
         处理新版制造详情页右下角按钮状态：
         - 有制造门槛（前往查看 / 可生产提示）-> 自动持久化排除到 config/profit_exclude.json 并返回 False
-        - 一键补齐 -> 打开一键补齐清单并点击总价按钮购买（支持最多 3 次重试）
+        - 一键补齐 -> 打开一键补齐清单，按价格风控熔断校验后点击总价按钮购买（支持最多 3 次重试）
         - 生产 / 开始生产 -> 直接点击开始制造
         """
         img = self._grab_image(context)
@@ -255,6 +260,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
             print(f"[MaaCraft] ⚠️ 检测到制造门槛，自动标记排除 {target} ({reason})")
             add_persisted_exclude(target, dep=dep, reason=reason)
             return False
+
+        est_cost = (price_meta or {}).get("estimated_material_cost")
+        est_profit = (price_meta or {}).get("estimated_profit")
 
         # 若缺少材料，走新版“一键补齐”清单
         if "补齐" in btn_text:
@@ -280,8 +288,15 @@ class BlackSiteCraftOrchestrator(CustomAction):
                             else:
                                 price_xy = (int(pbox.x + pbox.w // 2), int(pbox.y + pbox.h // 2))
 
-                    if price is None or price <= 0:
-                        print(f"[MaaCraft] 一键补齐价格异常/含不可购材料 (price={price})，按 Esc 放弃该物品")
+                    price_ok, guard_reason = evaluate_buy_price_guard(
+                        price,
+                        estimated_cost=est_cost,
+                        estimated_profit=est_profit,
+                        max_cost_ratio=price_guard_max_ratio,
+                        min_net_profit=price_guard_min_profit,
+                    )
+                    if not price_ok:
+                        print(f"[MaaCraft] ⚠️ 触发价格风控熔断，放弃 {target} ({guard_reason})，按 Esc 顺延候选")
                         self._press_esc(context)
                         return False
 
@@ -347,6 +362,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
         target: str,
         *,
         consume_config: bool,
+        price_meta: dict[str, Any] | None = None,
+        price_guard_max_ratio: float = 1.25,
+        price_guard_min_profit: float = 0.0,
     ) -> bool:
         reference = self._build_reference_list(dep, category, target)
         factor = float(self.static_cfg["OCR_factors"][dep])
@@ -408,6 +426,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         dep,
                         target,
                         consume_config=consume_config,
+                        price_meta=price_meta,
+                        price_guard_max_ratio=price_guard_max_ratio,
+                        price_guard_min_profit=price_guard_min_profit,
                     )
                     self._ensure_back_on_craft_page(context)
                     return ok
@@ -447,9 +468,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
         profit_top_n: int,
         profit_min_hourly: float,
         profit_exclude: list[str],
-    ) -> tuple[dict[str, list[tuple[str | None, str, str]]], bool]:
+    ) -> tuple[dict[str, list[tuple[str | None, str, str, dict[str, Any]]]], bool]:
         """
-        返回 ({dep: [(category_or_None, target_name, meta_desc), ...]}, consume_user_config)。
+        返回 ({dep: [(category_or_None, target_name, meta_desc, price_meta), ...]}, consume_user_config)。
         """
         if use_profit_plan:
             plan = None
@@ -471,7 +492,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     print_profit_plan(plan)
 
             if plan is not None:
-                result: dict[str, list[tuple[str | None, str, str]]] = {dep: [] for dep in DEPARTMENTS}
+                result: dict[str, list[tuple[str | None, str, str, dict[str, Any]]]] = {dep: [] for dep in DEPARTMENTS}
                 deps_plan = plan.get("departments") or {}
                 for dep in DEPARTMENTS:
                     dep_catalog = self.static_cfg["departments"].get(dep) or {}
@@ -479,7 +500,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         name = str(cand["game_name"])
                         cat = next((c for c, items in dep_catalog.items() if name in items), None)
                         meta = f"+{round(cand['profit_per_hour']):,}/h"
-                        result[dep].append((cat, name, meta))
+                        price_meta = {
+                            "estimated_material_cost": cand.get("estimated_material_cost"),
+                            "estimated_profit": cand.get("estimated_profit"),
+                        }
+                        result[dep].append((cat, name, meta, price_meta))
                 return result, False
 
             print("[MaaCraft] 无可用联机收益方案，回退到 user_config.yaml 队列")
@@ -489,7 +514,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         result = {dep: [] for dep in DEPARTMENTS}
         for dep, entry in wait_list.items():
             if entry is not None:
-                result[dep].append((entry[0], entry[1], "user_config"))
+                result[dep].append((entry[0], entry[1], "user_config", {}))
         return result, True
 
     def _check_stash_full(self, context: Context, image: np.ndarray) -> str | None:
@@ -583,18 +608,13 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 "reason": reason,
                 "detected_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             }
-            alert_path.parent.mkdir(parents=True, exist_ok=True)
-            alert_path.write_text(
-                json.dumps(
-                    {
-                        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                        "message": msg,
-                        "blocked_departments": blocked,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+            atomic_write_json(
+                alert_path,
+                {
+                    "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "message": msg,
+                    "blocked_departments": blocked,
+                },
             )
         except Exception as exc:
             print(f"[MaaCraft] 写入 stash_alert.json 失败（忽略）: {exc}")
@@ -637,7 +657,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     alert_path.unlink(missing_ok=True)
                 else:
                     data["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-                    alert_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                    atomic_write_json(alert_path, data)
         except Exception:
             pass
 
@@ -720,17 +740,12 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 }
         try:
             path = PROJECT_ROOT / "config" / "bench_state.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(
-                    {
-                        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                        "benches": benches,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+            atomic_write_json(
+                path,
+                {
+                    "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "benches": benches,
+                },
             )
         except Exception:
             pass
@@ -748,6 +763,14 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         user_cfg = load_user_config()
         webhook_url = str(params.get("notify_webhook_url") or user_cfg.get("notify_webhook_url") or "").strip()
+        raw_ratio = params.get("price_guard_max_cost_ratio")
+        if raw_ratio is None:
+            raw_ratio = user_cfg.get("price_guard_max_cost_ratio", 1.25)
+        price_guard_max_ratio = float(raw_ratio) if raw_ratio is not None else 1.25
+        raw_min_profit = params.get("price_guard_min_profit")
+        if raw_min_profit is None:
+            raw_min_profit = user_cfg.get("price_guard_min_profit", 0.0)
+        price_guard_min_profit = float(raw_min_profit) if raw_min_profit is not None else 0.0
 
         candidates_map, consume_config = self._resolve_department_candidates(
             use_profit_plan=use_profit_plan,
@@ -817,7 +840,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
             if state == -2 and candidates_map[dep]:
                 crafted_ok = False
-                for rank, (category, target, meta) in enumerate(candidates_map[dep], start=1):
+                for rank, (category, target, meta, price_meta) in enumerate(candidates_map[dep], start=1):
                     if context.tasker.stopping:
                         break
                     print(
@@ -832,6 +855,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         category,
                         target,
                         consume_config=consume_config,
+                        price_meta=price_meta,
+                        price_guard_max_ratio=price_guard_max_ratio,
+                        price_guard_min_profit=price_guard_min_profit,
                     )
                     if ok:
                         crafted_ok = True

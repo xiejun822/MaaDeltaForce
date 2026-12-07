@@ -24,6 +24,8 @@ from agent.craft_service import (
     DEPARTMENT_LABELS,
     PROJECT_ROOT,
     USER_CONFIG_PATH,
+    atomic_dump_yaml,
+    atomic_write_json,
     load_static_config,
     load_user_config,
 )
@@ -447,6 +449,7 @@ class AppState(QObject):
         self.benches: dict[str, BenchState] = {dep: BenchState(dep=dep) for dep in DEPARTMENTS}
 
         self._runner_proc: QProcess | None = None
+        self._runner_stop_flag: Path | None = None
         self._current_task_label: str = ""
         self._stdout_buf: bytes = b""
         self._last_capture_mtime: float = 0.0
@@ -498,11 +501,7 @@ class AppState(QObject):
             self.gui_settings["save_draw"] = False
             if self.gui_settings.get("controller") == "cdp":
                 self.gui_settings["controller"] = "auto"
-        GUI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        GUI_SETTINGS_PATH.write_text(
-            json.dumps(self.gui_settings, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        atomic_write_json(GUI_SETTINGS_PATH, self.gui_settings)
         self.settings_updated.emit(dict(self.gui_settings))
         self._sync_preview_timer()
         self._poll_files(force=True)
@@ -519,8 +518,7 @@ class AppState(QObject):
             ucfg = ryaml.load(f) or {}
         for k, v in updates.items():
             ucfg[k] = v
-        with USER_CONFIG_PATH.open("w", encoding="utf-8") as f:
-            ryaml.dump(ucfg, f)
+        atomic_dump_yaml(ryaml, ucfg, USER_CONFIG_PATH)
 
     def save_department_queue(self, dep: str, entries: list[tuple[str, int]]) -> None:
         ryaml = YAML()
@@ -538,8 +536,7 @@ class AppState(QObject):
                 row.fa.set_flow_style()
                 seq.append(row)
             ucfg[dep] = seq
-        with USER_CONFIG_PATH.open("w", encoding="utf-8") as f:
-            ryaml.dump(ucfg, f)
+        atomic_dump_yaml(ryaml, ucfg, USER_CONFIG_PATH)
         self.toast_requested.emit("success", "队列已保存", f"{DEPARTMENT_LABELS[dep]} 静态制造队列已写入 user_config.yaml")
 
     # ---------- 收益与排除管理 ----------
@@ -592,8 +589,7 @@ class AppState(QObject):
                 "description": "自动记录的存在制造门槛/未解锁/人工排除的特勤处物品，联机获取收益方案时自动跳过。",
                 "items": items,
             }
-            PROFIT_EXCLUDE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            PROFIT_EXCLUDE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(PROFIT_EXCLUDE_PATH, payload)
             self.excludes = items
             self.excludes_updated.emit(self.excludes)
             self.toast_requested.emit("success", "已移出排除列表", f"已恢复 {item_name}，可重新刷新行情生效")
@@ -739,6 +735,14 @@ class AppState(QObject):
         ucfg = self.get_user_config()
         keepalive = int(ucfg.get("cloud_keepalive_interval") or 180)
 
+        stop_flag = PROJECT_ROOT / "debug" / env_name / f".stop_{os.getpid()}_{int(time.time() * 1000)}.flag"
+        stop_flag.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            stop_flag.unlink(missing_ok=True)
+        except Exception:
+            pass
+        self._runner_stop_flag = stop_flag
+
         args = [
             "-X",
             "utf8",
@@ -754,6 +758,8 @@ class AppState(QObject):
             str(keepalive),
             "--cdp-port",
             str(cdp_port),
+            "--stop-flag",
+            str(stop_flag),
         ]
         if ctrl != "auto":
             args.extend(["--controller", ctrl])
@@ -792,13 +798,23 @@ class AppState(QObject):
     def stop_maa_task(self) -> None:
         if not self.is_running or self._runner_proc is None:
             return
-        self.log_received.emit("[GUI] 正在停止当前任务...")
-        self._runner_proc.terminate()
-        QTimer.singleShot(2500, self._force_kill_if_still_running)
+        self.log_received.emit("[GUI] 正在向任务进程发送优雅停止信号...")
+        if self._runner_stop_flag is not None:
+            try:
+                self._runner_stop_flag.parent.mkdir(parents=True, exist_ok=True)
+                self._runner_stop_flag.write_text("stop", encoding="utf-8")
+            except Exception:
+                self._runner_proc.terminate()
+        else:
+            self._runner_proc.terminate()
+        target_proc = self._runner_proc
+        QTimer.singleShot(5000, lambda p=target_proc: self._force_kill_if_still_running(p))
 
-    def _force_kill_if_still_running(self) -> None:
-        if self._runner_proc is not None and self._runner_proc.state() != QProcess.ProcessState.NotRunning:
-            self._runner_proc.kill()
+    def _force_kill_if_still_running(self, target_proc: QProcess | None = None) -> None:
+        proc = target_proc or self._runner_proc
+        if proc is not None and proc is self._runner_proc and proc.state() != QProcess.ProcessState.NotRunning:
+            self.log_received.emit("[GUI] ⚠️ 任务进程超时未退出，正在强制终止...")
+            proc.kill()
 
     def _on_proc_output(self) -> None:
         if self._runner_proc is None:
@@ -821,6 +837,12 @@ class AppState(QObject):
 
         label = self._current_task_label
         self._runner_proc = None
+        if self._runner_stop_flag is not None:
+            try:
+                self._runner_stop_flag.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._runner_stop_flag = None
         self._current_task_label = ""
         self.task_state_changed.emit(False, "")
         self.log_received.emit(f"═══ 任务结束 [{label}] (exit={exit_code}) ═══")
@@ -901,8 +923,7 @@ class AppState(QObject):
                     for dep, b in self.benches.items()
                 },
             }
-            BENCH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            BENCH_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(BENCH_STATE_PATH, payload)
             self._last_bench_mtime = BENCH_STATE_PATH.stat().st_mtime
         except Exception:
             pass
@@ -937,7 +958,8 @@ class AppState(QObject):
                     b.remaining_sec = secs
                     b.finish_ts = time.time() + secs
                     b.note = "制造中"
-            self._save_bench_state()
+            if not self.is_running:
+                self._save_bench_state()
             self.benches_updated.emit()
             return
 
@@ -948,7 +970,8 @@ class AppState(QObject):
                     self.benches[dep].remaining_sec = 0
                     self.benches[dep].finish_ts = 0.0
                     self.benches[dep].note = "仓库空间不足"
-                    self._save_bench_state()
+                    if not self.is_running:
+                        self._save_bench_state()
                     self.benches_updated.emit()
                     break
 

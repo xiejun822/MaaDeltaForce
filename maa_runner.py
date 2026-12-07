@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -250,6 +251,7 @@ def main() -> int:
     parser.add_argument("--save-draw", action="store_true", help="强制开启 MaaFramework 识别可视化调试图")
     parser.add_argument("--no-save-draw", action="store_true", help="强制关闭识别可视化调试图")
     parser.add_argument("--test-image", default="", help="使用本地静态截图离线验证 Pipeline 与 OCR")
+    parser.add_argument("--stop-flag", default="", help="优雅停止信号文件路径（文件出现时自动触发 tasker.post_stop）")
     args = parser.parse_args()
 
     log_dir = PROJECT_ROOT / "debug" / args.env
@@ -312,11 +314,40 @@ def main() -> int:
             cap_param["auto_exit_cloud_on_wait"] = False
         pipeline_override[args.task] = {"custom_action_param": cap_param}
 
+    stop_flag_path = Path(args.stop_flag).resolve() if args.stop_flag else None
+    watcher_done = threading.Event()
+    if stop_flag_path is not None:
+        try:
+            stop_flag_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        def _watch_stop_flag() -> None:
+            while not watcher_done.is_set():
+                if stop_flag_path.exists():
+                    print(f"[Runner][{args.env.upper()}] 收到优雅停止信号，正在安全中止当前任务...")
+                    try:
+                        tasker.post_stop()
+                    except Exception as exc:
+                        print(f"[Runner][{args.env.upper()}] 触发 post_stop 失败: {exc}")
+                    return
+                watcher_done.wait(0.15)
+
+        threading.Thread(target=_watch_stop_flag, name="StopFlagWatcher", daemon=True).start()
+
     print(f"[Runner][{args.env.upper()}] 开始执行任务: {args.task} (override={pipeline_override})")
-    job = tasker.post_task(args.task, pipeline_override)
-    detail = job.wait().get()
-    print(f"[Runner][{args.env.upper()}] 任务结束: succeeded={job.succeeded}, task_id={getattr(detail, 'task_id', None)}")
-    return 0 if job.succeeded else 1
+    try:
+        job = tasker.post_task(args.task, pipeline_override)
+        detail = job.wait().get()
+        print(f"[Runner][{args.env.upper()}] 任务结束: succeeded={job.succeeded}, task_id={getattr(detail, 'task_id', None)}")
+        return 0 if job.succeeded else 1
+    finally:
+        watcher_done.set()
+        if stop_flag_path is not None:
+            try:
+                stop_flag_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
