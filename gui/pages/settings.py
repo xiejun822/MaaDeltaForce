@@ -134,16 +134,25 @@ class SettingsPage(ScrollArea):
         self._cards.append(c_retry)
 
         c_guard = SettingsRowCard(
-            "一键补齐溢价熔断上限（%）",
-            "联机利润模式下，若实测补齐总价超过估算成本的该百分比（或溢价吞没全部利润），自动按 Esc 跳过防亏损下单（0 = 关闭比例熔断）",
+            "一键补齐价格风控熔断（上限% / 保底净利）",
+            "联机利润模式下，实测补齐总价超过估算成本上限（0%=关闭）或溢价后净利低于保底值时，自动按 Esc 跳过防亏损下单",
             container,
         )
         self.spin_price_guard = SpinBox(c_guard)
         self.spin_price_guard.setRange(0, 300)
         self.spin_price_guard.setSingleStep(5)
         self.spin_price_guard.setSuffix("%")
-        self.spin_price_guard.setFixedWidth(140)
+        self.spin_price_guard.setToolTip("允许的最高补齐总价 / 估算成本百分比（0% 表示关闭比例上限）")
+        self.spin_price_guard.setFixedWidth(120)
+
+        self.spin_min_profit = SpinBox(c_guard)
+        self.spin_min_profit.setRange(-500000, 5000000)
+        self.spin_min_profit.setSingleStep(5000)
+        self.spin_min_profit.setToolTip("材料溢价后的保底预估净利下限（哈夫币）")
+        self.spin_min_profit.setFixedWidth(145)
+
         c_guard.add_control(self.spin_price_guard)
+        c_guard.add_control(self.spin_min_profit)
         grp_auto.addSettingCard(c_guard)
         self._cards.append(c_guard)
 
@@ -275,6 +284,9 @@ class SettingsPage(ScrollArea):
             raw_ratio = ucfg.get("price_guard_max_cost_ratio", 1.25)
             guard_pct = int(round(float(raw_ratio) * 100)) if raw_ratio is not None else 125
             self.spin_price_guard.setValue(max(0, min(300, guard_pct)))
+            raw_min_profit = ucfg.get("price_guard_min_profit", 0)
+            min_profit_val = int(round(float(raw_min_profit))) if raw_min_profit is not None else 0
+            self.spin_min_profit.setValue(max(-500000, min(5000000, min_profit_val)))
             self.edit_webhook.setText(str(ucfg.get("notify_webhook_url") or ""))
         finally:
             self._loading = False
@@ -288,6 +300,7 @@ class SettingsPage(ScrollArea):
         self.spin_keepalive.valueChanged.connect(self._schedule_user_cfg_save)
         self.spin_retry.valueChanged.connect(self._schedule_user_cfg_save)
         self.spin_price_guard.valueChanged.connect(self._schedule_user_cfg_save)
+        self.spin_min_profit.valueChanged.connect(self._schedule_user_cfg_save)
         self.edit_webhook.textChanged.connect(self._schedule_user_cfg_save)
         self.edit_webhook.editingFinished.connect(self._flush_user_config)
         self.btn_test_wh.clicked.connect(lambda: self.state.test_webhook(self.edit_webhook.text()))
@@ -364,6 +377,7 @@ class SettingsPage(ScrollArea):
                 "cloud_keepalive_interval": int(self.spin_keepalive.value()),
                 "stash_full_retry_interval": int(self.spin_retry.value()),
                 "price_guard_max_cost_ratio": round(int(self.spin_price_guard.value()) / 100.0, 2),
+                "price_guard_min_profit": int(self.spin_min_profit.value()),
                 "notify_webhook_url": self.edit_webhook.text().strip(),
             }
         )

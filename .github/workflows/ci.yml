@@ -27,3 +27,7 @@ jobs:
       - name: Run syntax, pipeline and unit checks
         shell: pwsh
         run: python -X utf8 tools\ci_verify.py --mode ci
+
+      - name: Run Cloudflare Feedback Worker auth tests
+        shell: pwsh
+        run: node tests\test_feedback_worker.mjs

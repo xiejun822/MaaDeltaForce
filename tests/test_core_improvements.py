@@ -417,5 +417,161 @@ class TestProfitSnapshotAndFormatter(unittest.TestCase):
         self.assertIn("9x39mm BP", entry.user_text or "")
 
 
+class TestEndToEndOrchestratorAndRollback(unittest.TestCase):
+    def test_atomic_dump_yaml_preserves_original_on_serialization_error(self) -> None:
+        from ruamel.yaml import YAML
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "user_config.yaml"
+            target.write_text("tech:\n  - [原始物品, -1]\n", encoding="utf-8")
+            ryaml = YAML()
+            # 传入无法被 YAML 序列化的自定义对象，确保原文件完好且无残留 .tmp 文件
+            with self.assertRaises(Exception):
+                atomic_dump_yaml(ryaml, {"bad": object()}, target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "tech:\n  - [原始物品, -1]\n")
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
+    def test_portable_update_script_contains_backup_and_rollback(self) -> None:
+        from agent.updater import launch_portable_update_script
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            extracted = base / "extracted"
+            app_root = base / "app"
+            extracted.mkdir()
+            app_root.mkdir()
+            with mock.patch("agent.updater.subprocess.Popen") as popen_mock:
+                script_path = launch_portable_update_script(
+                    extracted,
+                    app_root=app_root,
+                    wait_pid=999999,
+                    relaunch_after=False,
+                )
+                popen_mock.assert_called_once()
+                body = script_path.read_text(encoding="utf-8-sig")
+                self.assertIn("$BackupDir", body)
+                self.assertIn("rolling back", body)
+                self.assertIn("Test-Protected", body)
+
+    def test_orchestrator_price_guard_aborts_surge_and_allows_normal(self) -> None:
+        """
+        端到端验证 BlackSiteCraftOrchestrator._execute_selected_item_craft：
+        - 市场飙价时按 Esc 放弃、不点购买、不写入永久排除表；
+        - 价格正常时正常点击购买并点击生产。
+        """
+        import types
+
+        # 若在未安装 maafw/cv2 的轻量 CI 环境，临时注入轻量 stub 让编排器可导入并运行状态机测试
+        injected_mods: list[str] = []
+        if "maa" not in sys.modules:
+            try:
+                import maa.context  # noqa: F401
+            except ImportError:
+                maa_pkg = types.ModuleType("maa")
+                ctx_mod = types.ModuleType("maa.context")
+                ctx_mod.Context = object  # type: ignore[attr-defined]
+                ca_mod = types.ModuleType("maa.custom_action")
+
+                class _DummyCustomAction:
+                    class RunArg:
+                        custom_action_param = ""
+
+                    class RunResult:
+                        def __init__(self, success: bool = True) -> None:
+                            self.success = success
+
+                ca_mod.CustomAction = _DummyCustomAction  # type: ignore[attr-defined]
+                for name, mod in (("maa", maa_pkg), ("maa.context", ctx_mod), ("maa.custom_action", ca_mod)):
+                    sys.modules[name] = mod
+                    injected_mods.append(name)
+
+        if "cv2" not in sys.modules:
+            try:
+                import cv2  # noqa: F401
+            except ImportError:
+                sys.modules["cv2"] = types.ModuleType("cv2")
+                injected_mods.append("cv2")
+        if "numpy" not in sys.modules:
+            try:
+                import numpy  # noqa: F401
+            except ImportError:
+                np_mod = types.ModuleType("numpy")
+                np_mod.ndarray = object  # type: ignore[attr-defined]
+                sys.modules["numpy"] = np_mod
+                injected_mods.append("numpy")
+
+        try:
+            from agent.actions import BlackSiteCraftOrchestrator
+
+            class _Reco:
+                def __init__(self, hit: bool, text: str = "", box: tuple[int, int, int, int] | None = None) -> None:
+                    self.hit = hit
+                    self.best_result = types.SimpleNamespace(text=text, box=box) if hit or text else None
+                    self.all_results = [self.best_result] if self.best_result else []
+
+            class _FakeContext:
+                def __init__(self, modal_price_text: str) -> None:
+                    self.tasker = types.SimpleNamespace(stopping=False)
+                    self.actions: list[tuple[str, dict | None]] = []
+                    self._modal_price_text = modal_price_text
+                    self._bought = False
+
+                def run_action(self, name: str, pipeline_override: dict | None = None) -> None:
+                    self.actions.append((name, pipeline_override))
+                    if name == "BlackSiteClickAt" and pipeline_override:
+                        xy = pipeline_override["BlackSiteClickAt"]["target"]
+                        if xy == [640, 502]:
+                            self._bought = True
+
+                def run_recognition(self, name: str, _img: object, pipeline_override: dict | None = None) -> _Reco:
+                    if name == "BlackSiteReadActionButton":
+                        return _Reco(True, "开始生产" if self._bought else "一键补齐", (1050, 610, 140, 44))
+                    if name == "BlackSiteReadActionHint":
+                        return _Reco(False)
+                    if name == "BlackSiteBuyModalTitle":
+                        return _Reco(not self._bought, "一键补齐清单")
+                    if name == "BlackSiteScanPrice":
+                        return _Reco(True, self._modal_price_text, (590, 480, 100, 44))
+                    return _Reco(False)
+
+            orch = BlackSiteCraftOrchestrator()
+            orch._grab_image = lambda _ctx: object()  # type: ignore[method-assign]
+
+            # 场景 1：飙价 180,000（估算成本 100,000 × 1.25 = 125,000）-> 触发熔断按 Esc、不点购买、不写永久排除表
+            ctx_surge = _FakeContext("180,000")
+            with mock.patch("agent.actions.add_persisted_exclude") as exc_mock:
+                ok_surge = orch._execute_selected_item_craft(
+                    ctx_surge,
+                    "work",
+                    "9x39mm BP",
+                    consume_config=False,
+                    price_meta={"estimated_material_cost": 100000, "estimated_profit": 30000},
+                    price_guard_max_ratio=1.25,
+                    price_guard_min_profit=0.0,
+                )
+            self.assertFalse(ok_surge)
+            exc_mock.assert_not_called()
+            action_names = [a[0] for a in ctx_surge.actions]
+            self.assertIn("BlackSitePressEsc", action_names)
+            self.assertFalse(ctx_surge._bought)
+
+            # 场景 2：正常价格 95,000 -> 放行购买并点击开始生产
+            ctx_ok = _FakeContext("95,000")
+            ok_normal = orch._execute_selected_item_craft(
+                ctx_ok,
+                "work",
+                "9x39mm BP",
+                consume_config=False,
+                price_meta={"estimated_material_cost": 100000, "estimated_profit": 30000},
+                price_guard_max_ratio=1.25,
+                price_guard_min_profit=0.0,
+            )
+            self.assertTrue(ok_normal)
+            self.assertTrue(ctx_ok._bought)
+        finally:
+            for name in injected_mods:
+                sys.modules.pop(name, None)
+
+
 if __name__ == "__main__":
     unittest.main()

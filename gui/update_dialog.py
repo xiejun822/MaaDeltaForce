@@ -123,9 +123,9 @@ class UpdateDialog(MessageBoxBase):
         extra_row.addStretch(1)
 
         if info.install_mode == "portable":
-            tip = CaptionLabel("更新后将自动重启，完整保留配置与云游戏登录态", self)
+            tip = CaptionLabel("强制 SHA-256 校验 · 失败自动回滚 · 保留配置与云游戏登录态", self)
         elif info.install_mode == "installer":
-            tip = CaptionLabel("将下载并静默覆盖升级安装，保留个人配置", self)
+            tip = CaptionLabel("强制 SHA-256 校验后静默覆盖升级，保留个人配置", self)
         else:
             tip = CaptionLabel("当前为源码开发环境，建议 git pull 或在浏览器下载", self)
         tip.setStyleSheet(f"color: {pal['muted']};")

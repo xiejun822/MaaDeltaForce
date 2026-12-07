@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 from agent.craft_service import PROJECT_ROOT
 
-GITHUB_REPO = "quensol/MaaDeltaForce"
+GITHUB_REPO = os.environ.get("MAADF_GITHUB_REPO", "").strip() or "quensol/MaaDeltaForce"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 USER_AGENT = "MaaDeltaForce-Updater/1.0"
@@ -952,10 +952,14 @@ function Test-Protected([string]$RelPosix) {{
     return $false
 }}
 
-# 2. 复制文件并跳过受保护的个人配置/缓存
+# 2. 复制文件并跳过受保护的个人配置/缓存（覆盖前先备份旧文件，失败自动回滚防半升级损坏）
+$BackupDir = Join-Path $WorkDir ("backup_" + (Get-Date -Format 'yyyyMMdd_HHmmss'))
 $files = Get-ChildItem -Path $SrcDir -Recurse -File
 $copied = 0
 $skipped = 0
+$failed = 0
+$backedUp = @()
+$createdNew = @()
 foreach ($f in $files) {{
     $rel = $f.FullName.Substring($SrcDir.Length).TrimStart('\\', '/')
     if (Test-Protected $rel) {{
@@ -966,6 +970,16 @@ foreach ($f in $files) {{
     $dstParent = Split-Path -Parent $dstFile
     if (-not (Test-Path $dstParent)) {{
         New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+    }}
+    $existed = Test-Path $dstFile
+    if ($existed) {{
+        $bakFile = Join-Path $BackupDir $rel
+        $bakParent = Split-Path -Parent $bakFile
+        if (-not (Test-Path $bakParent)) {{
+            New-Item -ItemType Directory -Path $bakParent -Force | Out-Null
+        }}
+        Copy-Item -Path $dstFile -Destination $bakFile -Force -ErrorAction SilentlyContinue
+        $backedUp += $rel
     }}
     $ok = $false
     for ($retry = 0; $retry -lt 6; $retry++) {{
@@ -979,11 +993,33 @@ foreach ($f in $files) {{
     }}
     if ($ok) {{
         $copied++
+        if (-not $existed) {{ $createdNew += $rel }}
     }} else {{
-        Write-Log "WARN failed to copy: $rel"
+        $failed++
+        Write-Log "ERROR failed to copy: $rel"
+        break
     }}
 }}
-Write-Log "Copy finished: copied=$copied skipped=$skipped"
+if ($failed -gt 0) {{
+    Write-Log "Update failed ($failed errors), rolling back $($backedUp.Count) overwritten and $($createdNew.Count) new files..."
+    foreach ($rel in $createdNew) {{
+        $dstFile = Join-Path $DstDir $rel
+        Remove-Item -Path $dstFile -Force -ErrorAction SilentlyContinue
+    }}
+    foreach ($rel in $backedUp) {{
+        $bakFile = Join-Path $BackupDir $rel
+        $dstFile = Join-Path $DstDir $rel
+        if (Test-Path $bakFile) {{
+            Copy-Item -Path $bakFile -Destination $dstFile -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+    Write-Log "Rollback finished."
+}} else {{
+    Write-Log "Copy finished: copied=$copied skipped=$skipped"
+    if (Test-Path $BackupDir) {{
+        Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+}}
 
 # 3. 重启主程序
 if ($RelaunchExe -and (Test-Path $RelaunchExe)) {{

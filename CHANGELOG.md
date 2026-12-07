@@ -2,6 +2,17 @@
 
 本项目遵循语义化版本规范；每次打 `v*` 标签发版时，GitHub Actions 会自动优先读取本文件中对应版本章节作为 Release 说明（若未填写对应章节，则自动按提交记录分类生成）。
 
+## [Unreleased]
+
+### 🛡️ 安全与可靠性加固
+- **一键补齐价格风控熔断**：联机利润模式下单前实时比对实测补齐总价与 `moligod` 估算成本/预估净利，超过溢价比例上限（默认 `125%`）或溢价后净利低于保底值（默认 `0`）时自动按 `Esc` 放弃并顺延下一个备选，防止市场突发飙价导致亏损下单；设置页、`user_config.yaml`、`maa_runner.py` CLI 与 `interface.json` 均支持调整。
+- **配置原子写盘与任务优雅停机**：`user_config.yaml`、`bench_state.json`、`profit_plan.json`、`profit_exclude.json`、`stash_alert.json`、`gui_settings.json` 全面切换为同目录临时文件 + `fsync` + `os.replace` 原子写盘，消除多进程双写损坏风险；GUI 停止任务改为通过 `--stop-flag` 通知 `maa_runner.py` 触发 `tasker.post_stop()`（启动等待阶段亦可即时中断），避免直接强杀导致状态异常。
+- **自动更新器强校验与回滚**：`SHA256SUMS.txt` 改为优先直连官方 GitHub 源并在多镜像间交叉比对一致性，默认拒绝安装缺少校验值的更新包；解压前拦截 Zip Slip 路径穿越与符号链接；便携版 PowerShell 原地热替换新增覆盖前备份与失败自动回滚。
+- **反馈后台鉴权加固**：Cloudflare Feedback Worker 移除 `?token=` URL 明文传参，改为 `POST /admin/login` 签发 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie，统一添加 `Referrer-Policy: no-referrer` / `X-Frame-Options: DENY` / `X-Content-Type-Options: nosniff`，并对 Cookie 触发的 `DELETE` 操作增加同源 `Origin` 防 CSRF 校验。
+
+### ✅ 自动化测试与 CI
+- 新增 `tests/test_core_improvements.py`（Python 单元与编排器状态机测试）与 `tests/test_feedback_worker.mjs`（Cloudflare Worker 鉴权与防 CSRF 测试），并接入 `tools/ci_verify.py` 与 GitHub Actions CI 自动执行。
+
 ## [v1.0.2] - 2026-12-06
 
 ### 🐛 关键问题修复

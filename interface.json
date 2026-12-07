@@ -106,20 +106,22 @@
         {
             "name": "BlackSiteProfitCraft",
             "label": "特勤处自动制造（实时最高每小时利润·单轮）",
-            "description": "联机拉取每小时利润最高方案，自动收菜并按 Top-5 顺延补购材料与启动制造。",
+            "description": "联机拉取每小时利润最高方案，自动收菜并按 Top-5 顺延补购材料与启动制造（含价格风控熔断）。",
             "entry": "BlackSiteProfitCraftEntry",
             "default_check": true,
             "option": [
-                "ProfitFacilityLevel"
+                "ProfitFacilityLevel",
+                "PriceGuardPolicy"
             ]
         },
         {
             "name": "BlackSiteProfitLoop",
             "label": "特勤处无人值守循环（每轮刷新最高利润）",
-            "description": "每轮制造前自动联机刷新实时最高每小时利润方案，等待期间定时后台保活。",
+            "description": "每轮制造前自动联机刷新实时最高每小时利润方案，等待期间自动退游省时长或后台保活（含价格风控熔断）。",
             "entry": "BlackSiteProfitLoopEntry",
             "option": [
                 "ProfitFacilityLevel",
+                "PriceGuardPolicy",
                 "KeepAliveInterval"
             ]
         },
@@ -309,6 +311,68 @@
                                 "dry_run": false,
                                 "loop": true,
                                 "keepalive_interval": 0
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "PriceGuardPolicy": {
+            "type": "select",
+            "label": "一键补齐价格风控熔断",
+            "description": "当实测补齐总价超过估算成本上限或溢价吞没预估净利时，自动按 Esc 放弃并顺延下一个候选。",
+            "default_case": "Standard125",
+            "cases": [
+                {
+                    "name": "Standard125",
+                    "label": "标准保护（最多溢价 25% 且净利 ≥ 0）",
+                    "pipeline_override": {
+                        "BlackSiteProfitCraftEntry": {
+                            "custom_action_param": {
+                                "price_guard_max_cost_ratio": 1.25,
+                                "price_guard_min_profit": 0
+                            }
+                        },
+                        "BlackSiteProfitLoopEntry": {
+                            "custom_action_param": {
+                                "price_guard_max_cost_ratio": 1.25,
+                                "price_guard_min_profit": 0
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Strict110",
+                    "label": "严格保护（最多溢价 10% 且净利 ≥ 5,000）",
+                    "pipeline_override": {
+                        "BlackSiteProfitCraftEntry": {
+                            "custom_action_param": {
+                                "price_guard_max_cost_ratio": 1.1,
+                                "price_guard_min_profit": 5000
+                            }
+                        },
+                        "BlackSiteProfitLoopEntry": {
+                            "custom_action_param": {
+                                "price_guard_max_cost_ratio": 1.1,
+                                "price_guard_min_profit": 5000
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Disabled",
+                    "label": "关闭比例熔断（仅校验价格 > 0）",
+                    "pipeline_override": {
+                        "BlackSiteProfitCraftEntry": {
+                            "custom_action_param": {
+                                "price_guard_max_cost_ratio": 0,
+                                "price_guard_min_profit": -1000000000
+                            }
+                        },
+                        "BlackSiteProfitLoopEntry": {
+                            "custom_action_param": {
+                                "price_guard_max_cost_ratio": 0,
+                                "price_guard_min_profit": -1000000000
                             }
                         }
                     }

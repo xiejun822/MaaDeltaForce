@@ -143,7 +143,11 @@ def _launch_cloud_shell_process(env_name: str, debug_port: int | None = None) ->
     )
 
 
-def create_controller(args: argparse.Namespace):
+def _stop_requested(stop_flag_path: Path | None) -> bool:
+    return stop_flag_path is not None and stop_flag_path.exists()
+
+
+def create_controller(args: argparse.Namespace, stop_flag_path: Path | None = None):
     if args.test_image:
         ctrl = StaticImageController(Path(args.test_image).resolve())
         ctrl.set_screenshot_target_short_side(720)
@@ -162,9 +166,13 @@ def create_controller(args: argparse.Namespace):
             _launch_cloud_shell_process(args.env, debug_port=args.cdp_port)
             deadline = time.time() + 25.0
             while time.time() < deadline:
+                if _stop_requested(stop_flag_path):
+                    raise InterruptedError("收到优雅停止信号，已中止等待云游戏启动")
                 if _cdp_page_ready(args.cdp_port):
                     break
                 time.sleep(0.5)
+            if _stop_requested(stop_flag_path):
+                raise InterruptedError("收到优雅停止信号，已中止任务")
             time.sleep(3.0)
         print(f"[Runner][{args.env.upper()}] 使用 CDP 控制器连接 127.0.0.1:{args.cdp_port}")
         ctrl = CdpCloudController(host="127.0.0.1", port=args.cdp_port)
@@ -180,6 +188,8 @@ def create_controller(args: argparse.Namespace):
             hwnd = cls = title = None
             deadline = time.time() + 25.0
             while time.time() < deadline:
+                if _stop_requested(stop_flag_path):
+                    raise InterruptedError("收到优雅停止信号，已中止等待云游戏启动")
                 try:
                     hwnd, cls, title = find_target_hwnd(r"^MaaEnd\.CloudShell$", win_regex)
                     break
@@ -188,7 +198,10 @@ def create_controller(args: argparse.Namespace):
             if hwnd is None:
                 raise RuntimeError("自动启动云游戏外壳超时，请检查 cloud-shell/maaend-cloud.exe 是否正常运行。")
             print(f"[Runner][{args.env.upper()}] 云游戏外壳已启动，等待页面加载...")
-            time.sleep(3.0)
+            for _ in range(6):
+                if _stop_requested(stop_flag_path):
+                    raise InterruptedError("收到优雅停止信号，已中止任务")
+                time.sleep(0.5)
         print(f"[Runner][{args.env.upper()}] 已匹配云游戏外壳窗口: HWND={hwnd}, class={cls!r}, title={title!r}")
         ctrl = Win32Controller(
             hWnd=hwnd,
@@ -251,6 +264,8 @@ def main() -> int:
     parser.add_argument("--save-draw", action="store_true", help="强制开启 MaaFramework 识别可视化调试图")
     parser.add_argument("--no-save-draw", action="store_true", help="强制关闭识别可视化调试图")
     parser.add_argument("--test-image", default="", help="使用本地静态截图离线验证 Pipeline 与 OCR")
+    parser.add_argument("--max-cost-ratio", type=float, default=None, help="覆盖一键补齐价格风控比例上限（如 1.25，0 表示关闭）")
+    parser.add_argument("--min-net-profit", type=float, default=None, help="覆盖一键补齐溢价后的保底预估净利下限（哈夫币）")
     parser.add_argument("--stop-flag", default="", help="优雅停止信号文件路径（文件出现时自动触发 tasker.post_stop）")
     args = parser.parse_args()
 
@@ -267,13 +282,21 @@ def main() -> int:
     resource.register_custom_action("BlackSiteFetchProfitsAction", BlackSiteFetchProfitsAction())
     resource.register_custom_action("BlackSiteCraftOrchestrator", BlackSiteCraftOrchestrator())
 
+    stop_flag_path = Path(args.stop_flag).resolve() if args.stop_flag else None
+
     print(f"[Runner][{args.env.upper()}] 日志目录: {log_dir} | save_draw={save_draw}")
     print(f"[Runner][{args.env.upper()}] 加载资源包: {RESOURCE_DIR}")
     if not resource.post_bundle(str(RESOURCE_DIR)).wait().succeeded:
         raise RuntimeError(f"加载资源包失败: {RESOURCE_DIR}")
     print(f"[Runner][{args.env.upper()}] 资源加载完成，已加载节点数: {len(resource.node_list)}")
 
-    controller = create_controller(args)
+    try:
+        controller = create_controller(args, stop_flag_path=stop_flag_path)
+    except InterruptedError as exc:
+        print(f"[Runner][{args.env.upper()}] {exc}")
+        if stop_flag_path is not None:
+            stop_flag_path.unlink(missing_ok=True)
+        return 0
     if not controller.post_connection().wait().succeeded:
         raise RuntimeError("控制器连接失败")
 
@@ -312,15 +335,18 @@ def main() -> int:
         }
         if args.no_auto_exit or ctrl_mode == "native":
             cap_param["auto_exit_cloud_on_wait"] = False
+        if args.max_cost_ratio is not None:
+            cap_param["price_guard_max_cost_ratio"] = float(args.max_cost_ratio)
+        if args.min_net_profit is not None:
+            cap_param["price_guard_min_profit"] = float(args.min_net_profit)
         pipeline_override[args.task] = {"custom_action_param": cap_param}
 
-    stop_flag_path = Path(args.stop_flag).resolve() if args.stop_flag else None
     watcher_done = threading.Event()
     if stop_flag_path is not None:
-        try:
+        if stop_flag_path.exists():
+            print(f"[Runner][{args.env.upper()}] 启动前已收到优雅停止信号，直接退出")
             stop_flag_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+            return 0
 
         def _watch_stop_flag() -> None:
             while not watcher_done.is_set():
